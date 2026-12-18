@@ -9,7 +9,7 @@ A free opencode limit resetter + proxy rotator (WARP) made for linux.
 
 # Usage
 
-Simply run the script to initiate a reset. It will automatically kill required opencode processes.
+Simply run `python3 reset.py`. It will automatically kill required opencode processes before resetting.
 
 Use the launch arg `--auto` to detect if a chat is blocked and automatically reset your limit and restart the chat.
 
