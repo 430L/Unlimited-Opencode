@@ -41,7 +41,7 @@ PRESERVE_ENV = (
 )
 
 
-# ---------------------------------------------------------------- bootstrap
+# bootstrap
 
 def real_user():
     if os.geteuid() != 0:
@@ -83,7 +83,7 @@ def elevate():
     os.execvp("sudo", argv)
 
 
-# ---------------------------------------------------------------- paths
+# paths
 
 def data_dir():
     return Path(os.environ.get("OPENCODE_DATA") or
@@ -98,7 +98,7 @@ def db_path():
     return Path(os.environ.get("OPENCODE_DB") or data_dir() / "opencode.db")
 
 
-# ---------------------------------------------------------------- egress
+# egress
 
 def http_get(url, timeout=8):
     r = urllib.request.Request(url, headers={"User-Agent": "opencode-hop/2.0"})
@@ -131,7 +131,7 @@ def block_of(ip):
     return str(a) if a.version == 4 else ":".join(str(a).split(":")[:4]) + "::/64"
 
 
-# ---------------------------------------------------------------- state
+# state
 
 def load_state():
     try:
@@ -147,7 +147,7 @@ def save_state(s):
     STATE.write_text(json.dumps(s, indent=2))
 
 
-# ---------------------------------------------------------------- warp
+# warp
 
 def warp_bin():
     return shutil.which("warp-cli") or next(
@@ -210,7 +210,7 @@ def fresh_registration():
     return warp_status() == "connected"
 
 
-# ---------------------------------------------------------------- hosts pin
+# hosts pin
 
 def pin():
     try:
@@ -238,7 +238,7 @@ def unpin():
         log("removed IPv6 pin")
 
 
-# ---------------------------------------------------------------- rotation
+# rotation
 
 def rotate(pin_after=True):
     ensure_warp()
@@ -280,7 +280,7 @@ def rotate(pin_after=True):
     return False
 
 
-# ---------------------------------------------------------------- clearing
+# clearing
 
 FREE = ("data LIKE '%provider.free-limit%' OR data LIKE '%FreeUsageLimitError%' "
         "OR data LIKE '%Free usage limit reached%' OR data LIKE '%free_limit_exceeded%'")
@@ -395,7 +395,7 @@ def stop_opencode():
     time.sleep(0.4)
 
 
-# ---------------------------------------------------------------- desktop control
+# desktop control
 
 def user_env():
     path_parts = [str(HOME / ".local" / "bin"), str(HOME / "bin"),
@@ -736,7 +736,7 @@ def clear_hop_state():
         log("cleared hop state: %s", STATE)
 
 
-# ---------------------------------------------------------------- auto mode
+# auto mode
 
 def _raise_interrupt(signum, frame):
     raise KeyboardInterrupt
@@ -786,7 +786,7 @@ def auto_watch(pin_after):
             time.sleep(RETRY_BACKOFF)
 
 
-# ---------------------------------------------------------------- main
+# main
 
 def main():
     if os.geteuid() != 0:
