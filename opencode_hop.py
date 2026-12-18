@@ -1,16 +1,3 @@
-#!/usr/bin/env python3
-# opencode_hop.py — one-shot OpenCode free-limit reset for Linux
-#
-#   python3 opencode_hop.py            # rotate WARP, clear client state, exit
-#   python3 opencode_hop.py --no-pin   # skip the /etc/hosts IPv6 pin
-#   python3 opencode_hop.py --off      # unpin + disconnect WARP when done
-#
-# Deletes the Cloudflare WARP registration to get a fresh IPv6 /64, verifies
-# the block actually changed, blacklists burned blocks, then stops OpenCode,
-# removes provider.free-limit rows from opencode.db, and drops caches.
-#
-# Needs python3 + cloudflare-warp. Prompts for sudo once and re-execs itself.
-
 import ipaddress
 import json
 import os
@@ -32,6 +19,26 @@ HOSTS = Path("/etc/hosts")
 HB, HE = "# >>> opencode-hop >>>", "# <<< opencode-hop <<<"
 MAX_ATTEMPTS = int(os.environ.get("HOP_ATTEMPTS", "12"))
 BURN_TTL = 26 * 3600
+
+
+def _env_float(name, default, floor):
+    try:
+        return max(floor, float(os.environ.get(name, default)))
+    except (TypeError, ValueError):
+        return default
+
+
+POLL = _env_float("HOP_POLL", 5.0, 1.0)
+DEBOUNCE = _env_float("HOP_DEBOUNCE", 2.0, 0.0)
+RETRY_BACKOFF = _env_float("HOP_RETRY", 30.0, 1.0)
+
+PRESERVE_ENV = (
+    "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+    "XAUTHORITY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION",
+    "LANG", "LC_ALL", "LC_CTYPE", "HOP_STATE", "HOP_ATTEMPTS", "HOP_POLL",
+    "HOP_DEBOUNCE", "HOP_RETRY", "OPENCODE_DATA", "OPENCODE_DB",
+    "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
+)
 
 
 # ---------------------------------------------------------------- bootstrap
@@ -56,7 +63,7 @@ def log(m, *a):
 
 
 def die(m):
-    log("error: " + m)
+    print(f"[{time.strftime('%H:%M:%S')}] error: {m}", file=sys.stderr, flush=True)
     sys.exit(1)
 
 
@@ -67,6 +74,13 @@ def run(cmd, timeout=25):
         return subprocess.CompletedProcess(cmd, 127, "", "missing")
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(cmd, 124, "", "timeout")
+
+
+def elevate():
+    env_args = [f"{k}={os.environ[k]}" for k in PRESERVE_ENV if os.environ.get(k)]
+    log("elevating with sudo…")
+    argv = ["sudo", "env", *env_args, sys.executable, os.path.abspath(__file__), *sys.argv[1:]]
+    os.execvp("sudo", argv)
 
 
 # ---------------------------------------------------------------- paths
@@ -149,8 +163,8 @@ def warp(*a, timeout=25):
 
 
 def warp_status():
-    out = "".join(x for x in (warp("status", timeout=10).stdout,
-                              warp("status", timeout=10).stderr)).lower()
+    r = warp("status", timeout=10)
+    out = (r.stdout + "\n" + r.stderr).lower()
     if "connecting" in out:
         return "connecting"
     if "connected" in out and "disconnected" not in out:
@@ -307,58 +321,301 @@ def _has_free_limit_error(data_text):
     return False
 
 
+OPENCODE_NAMES = {"opencode", "opencode-desktop", "ai.opencode", "opencode-cli", "opencode-pty"}
+
+
 def pids():
     me, out = os.getpid(), []
     for e in Path("/proc").iterdir():
         if not e.name.isdigit() or int(e.name) == me:
             continue
         try:
-            argv = (e / "cmdline").read_bytes().split(b"\0")
+            raw = (e / "cmdline").read_bytes()
         except OSError:
             continue
+        argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
         if not argv:
             continue
-        j = " ".join(a.decode("utf-8", "replace") for a in argv if a)
-        if os.path.basename(argv[0].decode("utf-8", "replace")) in ("opencode", "opencode-desktop") \
-                or "opencode serve" in j:
+        base = os.path.basename(argv[0])
+        joined = " ".join(argv)
+        if (base in OPENCODE_NAMES
+                or base.startswith("opencode-")
+                or "/opt/OpenCode/" in argv[0]
+                or "opencode serve" in joined
+                or "opencode-cli serve" in joined):
             out.append(int(e.name))
     return out
+
+
+def ancestors():
+    chain, pid = set(), os.getpid()
+    for _ in range(64):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            ppid = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        if ppid <= 1 or ppid in chain:
+            break
+        chain.add(ppid)
+        pid = ppid
+    return chain
+
+
+def proc_alive(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        state = stat.rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return False
+    return state != "Z"
 
 
 def stop_opencode():
     ps = pids()
     if not ps:
         return
-    log("stopping OpenCode: %s", ", ".join(map(str, ps)))
+    if set(ps) & ancestors():
+        die("this script is inside OpenCode's process tree; run it from an external terminal")
+    log("stopping OpenCode (%d process(es))", len(ps))
     for p in ps:
         try:
             os.kill(p, signal.SIGTERM)
         except OSError:
             pass
-    for _ in range(20):
-        if not any(Path(f"/proc/{p}").exists() for p in ps):
-            return
-        time.sleep(0.25)
+    deadline = time.time() + 5
+    while time.time() < deadline and any(proc_alive(p) for p in ps):
+        time.sleep(0.2)
     for p in ps:
+        if proc_alive(p):
+            try:
+                os.kill(p, signal.SIGKILL)
+            except OSError:
+                pass
+    time.sleep(0.4)
+
+
+# ---------------------------------------------------------------- desktop control
+
+def user_env():
+    path_parts = [str(HOME / ".local" / "bin"), str(HOME / "bin"),
+                  "/usr/local/bin", "/usr/bin", "/bin", "/usr/local/sbin",
+                  "/usr/sbin", "/sbin", os.environ.get("PATH", "")]
+    env = {
+        "HOME": str(HOME),
+        "USER": USER,
+        "LOGNAME": USER,
+        "SHELL": os.environ.get("SHELL", "/bin/sh"),
+        "PATH": ":".join(p for p in path_parts if p),
+    }
+    for k in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+              "XAUTHORITY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION",
+              "LANG", "LC_ALL", "LC_CTYPE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+              "XDG_DATA_HOME", "XDG_STATE_HOME"):
+        v = os.environ.get(k)
+        if v:
+            env[k] = v
+    if "XDG_RUNTIME_DIR" not in env and Path(f"/run/user/{UID}").is_dir():
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{UID}"
+    return env
+
+
+def as_user_argv(cmd):
+    if os.geteuid() != 0 or USER == "root":
+        return list(cmd)
+    e = user_env()
+    env_cmd = ["env", *[f"{k}={v}" for k, v in e.items()], *cmd]
+    ru = shutil.which("runuser")
+    if ru:
+        return [ru, "-u", USER, "--", *env_cmd]
+    return ["sudo", "-u", USER, "--", *env_cmd]
+
+
+def opencode_cli():
+    base = HOME / ".config" / "ai.opencode.desktop" / "cli"
+    if base.is_dir():
         try:
-            os.kill(p, signal.SIGKILL)
+            dirs = sorted((d for d in base.iterdir() if d.is_dir()),
+                          key=lambda p: p.stat().st_mtime, reverse=True)
         except OSError:
-            pass
-    time.sleep(0.5)
+            dirs = []
+        for d in dirs:
+            c = d / "opencode-cli"
+            if c.is_file() and os.access(c, os.X_OK):
+                return str(c)
+    for name in ("opencode-cli", "opencode"):
+        w = shutil.which(name)
+        if w:
+            return w
+    for c in (HOME / ".opencode" / "bin" / "opencode", "/usr/local/bin/opencode-cli",
+              "/usr/bin/opencode-cli"):
+        p = Path(c)
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    return None
+
+
+def desktop_binary():
+    for base in (Path("/usr/share/applications"), Path("/usr/local/share/applications"),
+                 HOME / ".local" / "share" / "applications"):
+        if not base.is_dir():
+            continue
+        try:
+            files = sorted(base.glob("*.desktop"))
+        except OSError:
+            continue
+        for f in files:
+            if "opencode" not in f.name.lower():
+                continue
+            try:
+                text = f.read_text(errors="replace")
+            except OSError:
+                continue
+            for line in text.splitlines():
+                if line.startswith("Exec="):
+                    exe = line[5:].strip().split()[0].strip('"')
+                    if exe and Path(exe).is_file() and os.access(exe, os.X_OK):
+                        return exe
+    for c in ("/opt/OpenCode/ai.opencode", "/opt/opencode/ai.opencode"):
+        if Path(c).is_file() and os.access(c, os.X_OK):
+            return c
+    for name in ("opencode-desktop", "ai.opencode"):
+        w = shutil.which(name)
+        if w:
+            return w
+    return None
+
+
+def restart_opencode():
+    exe = desktop_binary()
+    if not exe:
+        log("OpenCode desktop binary not found")
+        return False
+    try:
+        subprocess.Popen(as_user_argv([exe]), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError as e:
+        log("failed to relaunch OpenCode: %s", e)
+        return False
+    log("OpenCode relaunched")
+    return True
+
+
+def wait_service(timeout=20.0):
+    cli = opencode_cli()
+    if not cli:
+        return False
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        r = run(as_user_argv([cli, "service", "status"]), timeout=5)
+        out = (r.stdout or "") + (r.stderr or "")
+        if "http://" in out or "https://" in out:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def limit_rows():
+    db = db_path()
+    if not db.exists():
+        return []
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error:
+        return []
+    try:
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "session_message" not in tables:
+            return []
+        cols = {r[1] for r in con.execute("PRAGMA table_info(session_message)")}
+        if "data" not in cols:
+            return []
+        sid = "session_id" if "session_id" in cols else "NULL"
+        return [(r[0], r[1]) for r in con.execute(
+            f"SELECT id, {sid} FROM session_message WHERE {FREE}") if r[0]]
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+
+
+def all_limit_sessions():
+    return sorted({s for _, s in limit_rows() if s})
+
+
+def session_dir(sid):
+    db = db_path()
+    if not db.exists() or not sid:
+        return None
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for t in ("session_v2", "session"):
+                if t not in tables:
+                    continue
+                cols = {r[1] for r in con.execute(f"PRAGMA table_info({t})")}
+                for col in ("directory", "path"):
+                    if col in cols:
+                        row = con.execute(f"SELECT {col} FROM {t} WHERE id=?", (sid,)).fetchone()
+                        if row and row[0] and Path(row[0]).is_dir():
+                            return row[0]
+        finally:
+            con.close()
+    except sqlite3.Error:
+        pass
+    return None
+
+
+def continue_sessions(sessions):
+    if not sessions:
+        return 0
+    cli = opencode_cli()
+    if not cli:
+        log("OpenCode CLI not found — cannot send Continue")
+        return 0
+    outdir = STATE.parent / "continue"
+    outdir.mkdir(parents=True, exist_ok=True)
+    sent = 0
+    for i, sid in enumerate(sessions):
+        logf = outdir / f"{sid}.log"
+        try:
+            with open(logf, "ab") as out:
+                subprocess.Popen(as_user_argv([cli, "run", "--session", sid, "Continue"]),
+                                 stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                 cwd=session_dir(sid), start_new_session=True)
+            log("sent Continue to %s", sid)
+            sent += 1
+        except OSError as e:
+            log("failed to send Continue to %s: %s", sid, e)
+        if i + 1 < len(sessions):
+            time.sleep(2.0)
+    return sent
 
 
 def backup(db):
     BACKUPS.mkdir(parents=True, exist_ok=True)
+    existing = sorted(BACKUPS.glob("opencode-*.db"))
+    if existing:
+        log("backup: existing backup kept (%s)", existing[-1].name)
+        return
     dest = BACKUPS / f"opencode-{time.strftime('%Y%m%d-%H%M%S')}.db"
+    tmp = dest.with_name(dest.name + ".tmp")
     try:
         src = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-        out = sqlite3.connect(dest)
+        out = sqlite3.connect(tmp)
         with out:
             src.backup(out)
         out.close()
         src.close()
+        os.replace(tmp, dest)
         log("backup: %s", dest)
     except Exception as e:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
         log("backup failed (%s)", e)
 
 
@@ -452,9 +709,9 @@ def clear_caches():
     additional_dirs = [
         data_dir() / "cache" / "v8",
         data_dir() / "gpu",
-        Path.home() / "/.config/ai.opencode.desktop/Default/Cache",
-        Path.home() / "/.config/ai.opencode.desktop/Default/GPUCache",
-        Path.home() / "/.config/ai.opencode.desktop/Default/DawnWebGPUCache",
+        HOME / ".config" / "ai.opencode.desktop" / "Default" / "Cache",
+        HOME / ".config" / "ai.opencode.desktop" / "Default" / "GPUCache",
+        HOME / ".config" / "ai.opencode.desktop" / "Default" / "DawnWebGPUCache",
     ]
     for d in additional_dirs:
         if d.is_dir():
@@ -479,28 +736,101 @@ def clear_hop_state():
         log("cleared hop state: %s", STATE)
 
 
+# ---------------------------------------------------------------- auto mode
+
+def _raise_interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
+def auto_cycle(extra_sessions, pin_after):
+    stop_opencode()
+    sessions = sorted(set(extra_sessions) | set(all_limit_sessions()))
+    if not rotate(pin_after=pin_after):
+        log("rotation failed")
+        if restart_opencode():
+            wait_service()
+        return False
+    n = clear_state()
+    clear_caches()
+    clear_hop_state()
+    log("reset complete — %d limit row(s) cleared", n)
+    if restart_opencode():
+        if sessions and not wait_service():
+            log("warning: OpenCode service not ready yet")
+        continue_sessions(sessions)
+    return True
+
+
+def auto_watch(pin_after):
+    known = {row_id for row_id, _ in limit_rows()}
+    log("watching for free-limit errors every %gs — Ctrl-C to stop", POLL)
+    while True:
+        time.sleep(POLL)
+        rows = limit_rows()
+        known &= {row_id for row_id, _ in rows}
+        new = [(i, s) for i, s in rows if i not in known and s]
+        if not new:
+            continue
+        time.sleep(DEBOUNCE)
+        rows = limit_rows()
+        known &= {row_id for row_id, _ in rows}
+        new = [(i, s) for i, s in rows if i not in known and s]
+        if not new:
+            continue
+        sessions = sorted({s for _, s in new})
+        log("free limit detected in %d chat(s): %s", len(sessions), ", ".join(sessions))
+        if auto_cycle(sessions, pin_after):
+            known.update(i for i, _ in new)
+        else:
+            log("cycle failed — retrying in %gs", RETRY_BACKOFF)
+            time.sleep(RETRY_BACKOFF)
+
+
 # ---------------------------------------------------------------- main
 
 def main():
     if os.geteuid() != 0:
-        log("elevating with sudo…")
-        os.execvp("sudo", ["sudo", sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+        elevate()
 
     args = sys.argv[1:]
     do_pin = "--no-pin" not in args
     do_off = "--off" in args
+    do_auto = "--auto" in args
+    started = time.time()
 
+    stop_opencode()
     if not rotate(pin_after=do_pin):
         die("rotation failed — nothing cleared. Try again, or `HOP_ATTEMPTS=20 python3 opencode_hop.py`.")
-    stop_opencode()
+    sessions = all_limit_sessions() if do_auto else []
     n = clear_state()
     clear_caches()
     clear_hop_state()
+
+    if do_auto:
+        log("initial reset done in %.1fs — %d row(s) cleared", time.time() - started, n)
+        if restart_opencode():
+            if sessions and not wait_service():
+                log("warning: OpenCode service not ready yet")
+            continue_sessions(sessions)
+        try:
+            prev = signal.signal(signal.SIGTERM, _raise_interrupt)
+            try:
+                auto_watch(do_pin)
+            finally:
+                signal.signal(signal.SIGTERM, prev)
+        except KeyboardInterrupt:
+            log("watcher stopped")
+        if do_off:
+            unpin()
+            warp("disconnect", timeout=15)
+            log("WARP disconnected and pin removed")
+        return
+
     if do_off:
         unpin()
         warp("disconnect", timeout=15)
         log("WARP disconnected and pin removed")
-    log("done — %d limit row(s) cleared", n)
+    log("done in %.1fs — %d limit row(s) cleared", time.time() - started, n)
     log("reopen OpenCode and start a NEW session; a long chat burns the fresh quota fast")
 
 
@@ -508,4 +838,4 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        print()
+        sys.exit(130)

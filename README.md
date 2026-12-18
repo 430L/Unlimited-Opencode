@@ -1,0 +1,22 @@
+# Unlimited OpenCode (Linux)
+
+A free opencode limit resetter + proxy rotator (WARP) made for linux.
+
+# Requirements
+
+- Cloudflare Warp
+- Python 3
+
+# Usage
+
+Simply run the script to initiate a reset. It will automatically kill required opencode processes.
+
+Use the launch arg `--auto` to detect if a chat is blocked and automatically reset your limit and restart the chat.
+
+Use the launch arg `--no-pin` to disable pinning the IPv6
+
+Use the launch arg `--off` to disable IPv6 pinning and disconnect WARP.
+
+# Credits
+
+Made By Payson -- AI Assisted Project
