@@ -1,6 +1,10 @@
-# Unlimited OpenCode (Linux)
+# Unlimited OpenCode
 
-A free opencode limit resetter + proxy rotator (WARP) made for linux.
+A free local opencode limit resetter + proxy rotator (WARP) made for windows/linux.
+
+Todo: 
+
+- Fix automode support on linux opencode cli
 
 # Requirements
 
