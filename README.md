@@ -4,7 +4,7 @@ A free local opencode limit resetter + proxy rotator (WARP) made for windows/lin
 
 Todo: 
 
-- Fix automode support on linux opencode cli
+- [ ] Fix auto restart chats on Opencode CLI (linux)
 
 # Requirements
 
